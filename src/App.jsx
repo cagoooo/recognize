@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import * as XLSX from 'xlsx';
 import { auth, db, googleProvider } from './firebase';
 import { useAuth } from './hooks/useAuth';
 import { filterStudents } from './lib/search';
@@ -995,44 +994,111 @@ const StudentManager = ({ cls, userId, onBack, onStartGame }) => {
         setIsUploading(false);
     };
 
-    const handleFileUpload = (e) => {
+    const handleFileUpload = async (e) => {
         const file = e.target.files[0];
         if (!file) return;
-
-        const reader = new FileReader();
-        reader.onload = async (evt) => {
-            try {
-                const bstr = evt.target.result;
-                const wb = XLSX.read(bstr, { type: 'binary' });
-                const wsname = wb.SheetNames[0];
-                const ws = wb.Sheets[wsname];
-                const data = XLSX.utils.sheet_to_json(ws);
-
-                // 映射數據：嘗試匹配姓名與班級座號
-                const studentList = data.map(item => {
-                    // 支援對應繁體/簡體/英文欄位
-                    const name = item['姓名'] || item['Name'] || item['name'] || Object.values(item)[0];
-                    const seatNumber = item['班級座號'] || item['座號'] || item['SeatNumber'] || item['seat'];
-                    return { name, seatNumber: String(seatNumber || "") };
-                }).filter(s => s.name);
-
-                if (studentList.length > 0) {
-                    if (confirm(`偵測到 ${studentList.length} 位學生，是否確認匯入？`)) {
-                        setIsUploading(true);
-                        await batchAddStudents(studentList);
-                        setIsUploading(false);
-                        alert(`成功匯入 ${studentList.length} 位學生！`);
-                    }
-                } else {
-                    alert('未能偵測到有效的學生名單，請確保檔案包含「姓名」欄位。');
-                }
-            } catch (err) {
-                console.error("File parsing error:", err);
-                alert('檔案解析失敗，請確認檔案格式是否正確。');
-            }
-        };
-        reader.readAsBinaryString(file);
         e.target.value = ''; // Reset input
+
+        const cellToText = (val) => {
+            if (val === null || val === undefined) return '';
+            if (typeof val === 'object') {
+                if (Array.isArray(val.richText)) return val.richText.map((r) => r.text || '').join('');
+                if (val.result !== undefined) return String(val.result);
+                if (val.text !== undefined) return String(val.text);
+                if (val instanceof Date) return val.toISOString();
+            }
+            return String(val);
+        };
+
+        const parseCsvRows = (text) => {
+            const clean = text.replace(/^\uFEFF/, '');
+            const rows = [];
+            let row = [];
+            let cur = '';
+            let inQuotes = false;
+            for (let i = 0; i < clean.length; i++) {
+                const ch = clean[i];
+                if (inQuotes) {
+                    if (ch === '"' && clean[i + 1] === '"') { cur += '"'; i++; }
+                    else if (ch === '"') inQuotes = false;
+                    else cur += ch;
+                } else {
+                    if (ch === '"') inQuotes = true;
+                    else if (ch === ',') { row.push(cur.trim()); cur = ''; }
+                    else if (ch === '\r' || ch === '\n') {
+                        if (ch === '\r' && clean[i + 1] === '\n') i++;
+                        row.push(cur.trim());
+                        if (row.some((c) => c !== '')) rows.push(row);
+                        row = []; cur = '';
+                    } else cur += ch;
+                }
+            }
+            if (cur.length > 0 || row.length > 0) {
+                row.push(cur.trim());
+                if (row.some((c) => c !== '')) rows.push(row);
+            }
+            if (rows.length < 2) return [];
+            const headers = rows[0];
+            return rows.slice(1).map((r) => {
+                const obj = {};
+                headers.forEach((h, idx) => { if (h) obj[h] = r[idx] ?? ''; });
+                return obj;
+            });
+        };
+
+        try {
+            let data = [];
+            const lowerName = file.name.toLowerCase();
+            if (lowerName.endsWith('.xls')) {
+                alert('目前支援 .xlsx 與 .csv 格式，請先將舊版 .xls 另存為 .xlsx 後再匯入。');
+                return;
+            }
+            if (lowerName.endsWith('.csv')) {
+                data = parseCsvRows(await file.text());
+            } else {
+                const { default: ExcelJS } = await import('exceljs');
+                const wb = new ExcelJS.Workbook();
+                await wb.xlsx.load(await file.arrayBuffer());
+                const ws = wb.worksheets[0];
+                if (ws) {
+                    const headers = [];
+                    ws.getRow(1).eachCell({ includeEmpty: true }, (cell, colNumber) => {
+                        headers[colNumber] = cellToText(cell.value).trim();
+                    });
+                    ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+                        if (rowNumber === 1) return;
+                        const obj = {};
+                        row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+                            const key = headers[colNumber] || `col_${colNumber}`;
+                            obj[key] = cellToText(cell.value).trim();
+                        });
+                        if (Object.keys(obj).length > 0) data.push(obj);
+                    });
+                }
+            }
+
+            // 映射數據：嘗試匹配姓名與班級座號
+            const studentList = data.map(item => {
+                // 支援對應繁體/簡體/英文欄位
+                const name = item['姓名'] || item['Name'] || item['name'] || Object.values(item)[0];
+                const seatNumber = item['班級座號'] || item['座號'] || item['SeatNumber'] || item['seat'];
+                return { name, seatNumber: String(seatNumber || "") };
+            }).filter(s => s.name);
+
+            if (studentList.length > 0) {
+                if (confirm(`偵測到 ${studentList.length} 位學生，是否確認匯入？`)) {
+                    setIsUploading(true);
+                    await batchAddStudents(studentList);
+                    setIsUploading(false);
+                    alert(`成功匯入 ${studentList.length} 位學生！`);
+                }
+            } else {
+                alert('未能偵測到有效的學生名單，請確保檔案包含「姓名」欄位。');
+            }
+        } catch (err) {
+            console.error("File parsing error:", err);
+            alert('檔案解析失敗，請確認檔案格式是否正確。');
+        }
     };
 
     const handlePhotoUpload = async (e) => {
