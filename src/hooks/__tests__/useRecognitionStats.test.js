@@ -11,6 +11,7 @@ vi.mock('firebase/firestore', () => ({
 
 vi.mock('../../firebase', () => ({
     db: {},
+    auth: { currentUser: { uid: 'MOCK_TEACHER_UID' } },
 }));
 
 describe('useRecognitionStats Hook', () => {
